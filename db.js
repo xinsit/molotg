@@ -11,7 +11,6 @@ try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch(e) {}
 const now = () => Date.now();
 const uid = () => crypto.randomBytes(9).toString('hex');
 
-// ── Хранилище JSON ──────────────────────────────────────────
 class Store {
   constructor(name, defaults) {
     this.file = path.join(DATA_DIR, name);
@@ -73,13 +72,10 @@ const flushAll = async () => {
 };
 setInterval(() => flushAll().catch(() => {}), 5000).unref?.();
 
-// ═══════════════════════════════════════════════════════════════
-// ПОЛЬЗОВАТЕЛИ (User)
-// ═══════════════════════════════════════════════════════════════
 const User = {
   create({ username, name, password, email = null }) {
     username = String(username || '').toLowerCase().trim();
-    if (!/^[a-z0-9_]{3,32}$/.test(username)) return { error: 'Юзернейм: 3–32 символа (a-z0-9_)' };
+    if (!/^[a-z][a-z0-9]{4,15}$/.test(username)) return { error: 'Юзернейм: 5-16 символов (a-z0-9), начинается с буквы' };
     if (!name || !name.trim()) return { error: 'Имя обязательно' };
     if (!password || password.length < 6) return { error: 'Пароль минимум 6 символов' };
     if (this.findByUsername(username)) return { error: 'Этот юзернейм уже занят' };
@@ -105,6 +101,37 @@ const User = {
     if (!u) return null;
     try { return bcrypt.compareSync(String(password), u.passwordHash) ? u : null; } catch { return null; }
   },
+  update(username, patch = {}) {
+    const u = this.findByUsername(username);
+    if (!u) return { error: 'Не найден' };
+    if (patch.name !== undefined) {
+      if (!patch.name.trim()) return { error: 'Имя обязательно' };
+      u.name = patch.name.trim().slice(0, 64);
+    }
+    if (patch.bio !== undefined) u.bio = String(patch.bio).slice(0, 500);
+    if (patch.avatar !== undefined) u.avatar = patch.avatar || null;
+    
+    if (patch.username && patch.username.toLowerCase() !== u.username) {
+      const nu = patch.username.toLowerCase().trim();
+      if (!/^[a-z][a-z0-9]{4,15}$/.test(nu)) return { error: 'Юзернейм: 5-16 символов (a-z0-9)' };
+      if (this.findByUsername(nu)) return { error: 'Занят' };
+      const old = u.username;
+      u.username = nu;
+      for (const c of DB.chats.data.chats) {
+        for (const m of c.members || []) if (m.username === old) m.username = nu;
+        if (c.createdBy === old) c.createdBy = nu;
+      }
+      for (const m of DB.messages.data.messages) if (m.sender === old) m.sender = nu;
+      for (const g of DB.userGifts.data.userGifts) {
+        if (g.owner === old) g.owner = nu;
+        if (g.from === old) g.from = nu;
+        if (g.to === old) g.to = nu;
+      }
+      DB.chats.commit(); DB.messages.commit(); DB.userGifts.commit();
+    }
+    DB.users.commit();
+    return { user: u };
+  },
   setOnline(username, online) {
     const u = this.findByUsername(username);
     if (!u) return;
@@ -115,36 +142,35 @@ const User = {
   toPublic(u) {
     if (!u) return null;
     return {
-      id: u.id, username: u.username, name: u.name,bio: u.bio || '', avatar: u.avatar || null,
+      id: u.id, username: u.username, name: u.name,
+      bio: u.bio || '', avatar: u.avatar || null,
       verified: !!u.verified, online: !!u.online,
       lastSeen: u.lastSeen || null, stars: u.stars || 0,
     };
   },
-  search(query) {
-    const q = String(query || '').toLowerCase().replace(/^@+/, '');
+  search(query, excludeSelf) {
+    const q = String(query || '').toLowerCase().trim();
     if (!q) return [];
     return DB.users.data.users
+      .filter(u => u.username !== excludeSelf)
       .filter(u => u.username.includes(q) || u.name.toLowerCase().includes(q))
       .slice(0, 30)
       .map(u => this.toPublic(u));
   }
 };
 
-// ═══════════════════════════════════════════════════════════════
-// ЧАТЫ (Chat)
-// ═══════════════════════════════════════════════════════════════
 const Chat = {
   findById(id) { return DB.chats.data.chats.find(c => c.id === id) || null; },
   isMember(chat, u) { return (chat.members || []).some(m => m.username === u); },
   createPrivate(creator, target) {
-    if (creator === target) return { error: 'Нельзя создать чат с самим собой' };
+    if (creator === target) return { error: 'Нельзя с собой' };
     if (!User.findByUsername(target)) return { error: 'Пользователь не найден' };
     const existing = DB.chats.data.chats.find(c =>
       c.type === 'private' && c.members.length === 2 &&
       c.members.some(m => m.username === creator) &&
       c.members.some(m => m.username === target)
     );
-    if (existing) return { chat: existing };
+    if (existing) return { chat: existing, existed: true };
     const chat = {
       id: uid(), type: 'private', name: '', members: [
         { username: creator, role: 'member' },
@@ -168,9 +194,6 @@ const Chat = {
   }
 };
 
-// ═══════════════════════════════════════════════════════════════
-// СООБЩЕНИЯ (Message)
-// ═══════════════════════════════════════════════════════════════
 const Message = {
   findById(id) { return DB.messages.data.messages.find(m => m.id === id) || null; },
   listByChat(chatId) {
@@ -196,9 +219,6 @@ const Message = {
   }
 };
 
-// ═══════════════════════════════════════════════════════════════
-// ПОДАРКИ (Gift)
-// ═══════════════════════════════════════════════════════════════
 const DEFAULT_GIFTS = [
   { id: 'rose',    name: 'Роза',     emoji: '🌹', price: 1 },
   { id: 'heart',   name: 'Сердце',   emoji: '❤️', price: 3 },
@@ -217,7 +237,8 @@ const DEFAULT_GIFTS = [
 ];
 
 const Gift = {
-  seed() {if (DB.gifts.data.gifts.length > 0) return;
+  seed() {
+    if (DB.gifts.data.gifts.length > 0) return;
     DB.gifts.data.gifts = DEFAULT_GIFTS.map(g => ({ ...g, stock: 9999 }));
     DB.gifts.commit();
   },
@@ -226,7 +247,7 @@ const Gift = {
   buy(username, giftId, quantity = 1) {
     const u = User.findByUsername(username);
     const g = this.findById(giftId);
-    if (!u || !g) return { error: 'Ошибка: пользователь или подарок не найден' };
+    if (!u || !g) return { error: 'Ошибка' };
     const total = g.price * quantity;
     if (u.stars < total) return { error: `Не хватает ${total - u.stars} ⭐` };
     u.stars -= total;
@@ -254,19 +275,14 @@ const Gift = {
     const instance = DB.userGifts.data.userGifts.find(
       g => g.owner === sender && g.giftId === giftId && g.status === 'owned'
     );
-    if (!instance) return { error: 'У тебя нет этого подарка в инвентаре. Сначала купи его.' };
-
-    instance.status = 'sent';
-    instance.to = to;
-    instance.sentAt = now();
-
+    if (!instance) return { error: 'У тебя нет этого подарка. Сначала купи.' };
+    instance.status = 'sent'; instance.to = to; instance.sentAt = now();
     DB.userGifts.data.userGifts.push({
       id: uid(), owner: to, giftId: instance.giftId,
       giftName: instance.giftName, giftEmoji: instance.giftEmoji,
       price: instance.price, status: 'received', from: sender, sentAt: now(),
     });
     DB.userGifts.commit();
-
     if (chatId) {
       Message.send({ chatId, sender, text: message || `Подарил ${instance.giftEmoji} ${instance.giftName}`, type: 'gift', giftData: instance });
     }
