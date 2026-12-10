@@ -213,3 +213,185 @@
         <video id="record-video" autoplay playsinline muted></video>
         <button class="rec-btn" onclick="stopRecordCircle()"></button>
     </div>
+// --- ОКНО ЧАТА ---
+async function openChat(chatId, partnerUsername) {
+    state.currentChat = chatId;
+    state.partner = partnerUsername;
+    $('chat-area').classList.add('open');
+    $('chat-title').innerText = partnerUsername;
+    $('chat-avatar').innerHTML = getInitial(partnerUsername);
+    $('typing-indicator').innerText = '';
+    
+    socket.emit('join_chat', chatId);
+    const partnerData = await api('/api/users/by/' + partnerUsername);
+    if (partnerData.success) {
+        $('chat-status').innerText = partnerData.user.online ? 'В сети' : 'Был(а) ' + new Date(partnerData.user.lastSeen || Date.now()).toLocaleTimeString();
+    }
+    loadMessages();
+    loadInventory();
+}
+
+function closeChat() {
+    socket.emit('leave_chat', state.currentChat);
+    $('chat-area').classList.remove('open');
+    state.currentChat = null;
+    loadChats();
+}
+
+async function loadMessages() {
+    const msgs = await api('/api/messages/' + state.currentChat);
+    if (!Array.isArray(msgs)) return;
+    $('messages').innerHTML = msgs.map(m => renderMsg(m)).join('');
+    scrollBottom();
+}
+
+function renderMsg(m) {
+    const isMy = m.sender === state.user.username;
+    const time = new Date(m.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
+    let content = esc(m.text);
+    
+    if (m.type === 'gift' && m.giftData) {
+        content = `<div style="text-align:center; padding:10px;">
+            <div style="font-size:40px;">${m.giftData.giftEmoji}</div>
+            <div style="font-weight:bold; color:var(--star); margin-top:5px;">${m.giftData.giftName}</div>
+        </div>`;
+    } else if (m.type === 'image') {
+        content = `<img src="${m.text}" alt="Фото">`;
+    } else if (m.type === 'video') {
+        content = `<video src="${m.text}" controls></video>`;
+    } else if (m.type === 'circle') {
+        content = `<video src="${m.text}" class="circle-video" autoplay loop muted playsinline></video>`;
+    } else if (m.type === 'voice') {
+        content = `<audio src="${m.text}" controls></audio>`;
+    }
+
+    return `<div class="msg ${isMy ? 'my' : ''}" id="msg-${m.id}">
+        ${!isMy ? `<div class="msg-sender">${esc(m.sender)}</div>` : ''}
+        <div>${content}</div>
+        <span class="msg-time">${time}</span>
+    </div>`;
+}
+
+function appendMessage(m) {
+    $('messages').insertAdjacentHTML('beforeend', renderMsg(m));
+    scrollBottom();
+    playSound();
+}
+
+function scrollBottom() {
+    const el = $('messages');
+    el.scrollTop = el.scrollHeight;
+}
+
+function handleEnter(e) {
+    if (e.key === 'Enter' && !e.shiftKey) { 
+        e.preventDefault(); 
+        sendMsg(); 
+    }
+}
+
+async function sendMsg() {
+    const text = $('msg-input').value.trim();
+    if (!text) return;
+    $('msg-input').value = '';
+    const data = await api('/api/messages/send', 'POST', { chatId: state.currentChat, text });
+    if (data.success && !document.getElementById('msg-' + data.message.id)) {
+        appendMessage(data.message);
+    }
+}
+
+function sendTyping() {
+    if (!state.currentChat) return;
+    socket.emit('typing', { chatId: state.currentChat, username: state.user.username });
+}
+
+function playSound() {
+    try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        osc.type = 'sine'; osc.frequency.setValueAtTime(800, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(1200, ctx.currentTime + 0.1);
+        osc.connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime + 0.1);
+    } catch(e){}
+}
+
+// --- МЕДИА И ЗАГРУЗКИ ---
+async function uploadFile(input) {
+    if (!input.files || !input.files[0]) return;
+    const file = input.files[0];
+    const type = file.type.startsWith('image') ? 'image' : 'video';
+    const formData = new FormData();
+    formData.append('file', file);
+    
+    toast('Загрузка...', 'info');
+    const res = await fetch(API + '/api/messages/upload', {
+        method: 'POST', body: formData, credentials: 'include'
+    });
+    const data = await res.json();
+    if (data.success) {
+        await api('/api/messages/send', 'POST', { chatId: state.currentChat, type, text: data.url });
+    } else {
+        toast('Ошибка загрузки', 'error');
+    }
+    input.value = '';
+}
+
+async function uploadAvatar(input) {
+    if (!input.files || !input.files[0]) return;
+    const formData = new FormData();
+    formData.append('avatar', input.files[0]);
+    
+    toast('Загрузка аватарки...', 'info');
+    const res = await fetch(API + '/api/users/avatar', {
+        method: 'POST', body: formData, credentials: 'include'
+    });
+    const data = await res.json();
+    if (data.success) {
+        state.user.avatar = data.user.avatar;
+        updateProfileUI();
+        showProfile(); // Обновить модалку
+        toast('Аватарка обновлена!', 'success');
+    } else {
+        toast('Ошибка загрузки', 'error');
+    }
+}
+
+// --- ЗАПИСЬ КРУЖОЧКА ---
+let circleRecorder;
+async function startRecordCircle() {
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: true });
+        $('record-video').srcObject = stream;
+        $('video-record-screen').style.display = 'flex';
+        
+        let options = { mimeType: 'video/webm' };
+        if (!MediaRecorder.isTypeSupported(options.mimeType)) options = { mimeType: 'video/mp4' };
+        
+        circleRecorder = new MediaRecorder(stream, options);
+        recordedChunks = [];
+        
+        circleRecorder.ondataavailable = e => { if (e.data.size > 0) recordedChunks.push(e.data); };
+        circleRecorder.start();
+    } catch (err) {
+        toast('Нет доступа к камере', 'error');
+    }
+}
+
+function stopRecordCircle() {
+    if (!circleRecorder) return;
+    circleRecorder.onstop = async () => {
+        const blob = new Blob(recordedChunks, { type: 'video/webm' });
+        const file = new File([blob], 'circle.webm', { type: 'video/webm' });
+        
+        const formData = new FormData();
+        formData.append('file', file);
+        const res = await fetch(API + '/api/messages/upload', { method: 'POST', body: formData, credentials: 'include' });
+        const data = await res.json();
+        if (data.success) {
+            await api('/api/messages/send', 'POST', { chatId: state.currentChat, type: 'circle', text: data.url });
+        }
+        $('video-record-screen').style.display = 'none';
+        $('record-video').srcObject.getTracks().forEach(t => t.stop());
+    };
+    circleRecorder.stop();
+}
