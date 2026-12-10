@@ -590,3 +590,181 @@ function stopRecordCircle() {
     };
     circleRecorder.stop();
 }
+// --- АУДИО И ВИДЕО ЗВОНКИ (WebRTC) ---
+// Зеркалирование настроено так: ты видишь себя как в зеркале (CSS), 
+// а собеседник видит тебя в правильном (не зеркальном) виде.
+
+async function startCall() {
+    if (!state.partner) return;
+    try {
+        localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        $('local-video').srcObject = localStream;
+        $('call-screen').classList.remove('hidden');
+        
+        createPeerConnection(state.partner, false);
+        
+        const offer = await peerConnection.createOffer();
+        await peerConnection.setLocalDescription(offer);
+        
+        socket.emit('call_user', { to: state.partner, signal: offer });
+        toast('Звоним...', 'info');
+    } catch (err) {
+        toast('Ошибка доступа к микрофону', 'error');
+    }
+}
+
+async function acceptCall(data) {
+    try {
+        localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        $('local-video').srcObject = localStream;
+        $('call-screen').classList.remove('hidden');
+        
+        createPeerConnection(data.from, false);
+        
+        await peerConnection.setRemoteDescription(new RTCSessionDescription(data.signal));
+        const answer = await peerConnection.createAnswer();
+        await peerConnection.setLocalDescription(answer);
+        
+        socket.emit('answer_call', { to: data.from, signal: answer });
+    } catch (err) {
+        toast('Ошибка при принятии звонка', 'error');
+    }
+}
+
+function createPeerConnection(partnerUsername, isVideo) {
+    const configuration = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+    peerConnection = new RTCPeerConnection(configuration);
+
+    if (localStream) {
+        localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
+    }
+
+    peerConnection.ontrack = (event) => {
+        $('remote-video').srcObject = event.streams[0];
+    };
+
+    peerConnection.onicecandidate = (event) => {
+        if (event.candidate) {
+            socket.emit('ice_candidate', { to: partnerUsername, candidate: event.candidate });
+        }
+    };
+}
+
+function endCall() {
+    if (peerConnection) {
+        peerConnection.close();
+        peerConnection = null;
+    }
+    if (localStream) {
+        localStream.getTracks().forEach(t => t.stop());
+        localStream = null;
+    }
+    $('call-screen').classList.add('hidden');
+    $('local-video').srcObject = null;
+    $('remote-video').srcObject = null;
+    
+    socket.emit('end_call', { to: state.partner });
+    toast('Звонок завершен', 'info');
+}
+
+function endCallUI() {
+    if (peerConnection) {
+        peerConnection.close();
+        peerConnection = null;
+    }
+    if (localStream) {
+        localStream.getTracks().forEach(t => t.stop());
+        localStream = null;
+    }
+    $('call-screen').classList.add('hidden');
+    toast('Собеседник завершил звонок', 'info');
+}
+        // --- МАГАЗИН И ИНВЕНТАРЬ ---
+        async function loadGifts() {
+            const data = await api('/api/gifts');
+            if (!data.gifts) return;
+            $('gifts-list').innerHTML = data.gifts.map(g => `
+                <div class="gift-card">
+                    <div class="gift-emoji">${g.emoji}</div>
+                    <div style="font-weight:bold; font-size:14px;">${g.name}</div>
+                    <div class="gift-price">${g.price} ⭐</div>
+                    <button class="btn" style="padding:8px; font-size:12px;" onclick="buyGift('${g.id}')">Купить</button>
+                </div>
+            `).join('');
+        }
+
+        async function buyGift(giftId) {
+            const data = await api('/api/gifts/buy', 'POST', { giftId, quantity: 1 });
+            if (data.success) {
+                state.user.stars = data.balance;
+                updateProfileUI();
+                toast('Подарок куплен!', 'success');
+                loadInventory();
+            } else {
+                toast(data.error, 'error');
+            }
+        }
+
+        async function loadInventory() {
+            const data = await api('/api/gifts/my');
+            if (!data.inventory) return;
+            if (!data.inventory.length) return $('inventory-list').innerHTML = '<div style="color:var(--muted); font-size:14px; text-align:center;">Пусто. Купи что-нибудь!</div>';
+            
+            $('inventory-list').innerHTML = data.inventory.map(inv => `
+                <div class="user-item" style="cursor:default;">
+                    <div class="avatar" style="background:transparent; font-size:30px;">${inv.giftEmoji}</div>
+                    <div class="user-info">
+                        <div class="user-name">${inv.giftName} <span style="color:var(--muted); font-size:12px;">x${inv.count}</span></div>
+                    </div>
+                    ${state.currentChat ? `<button class="btn" style="width:auto; margin:0; padding:8px 12px; font-size:12px;" onclick="sendGift('${inv.giftId}')">Отправить</button>` : ''}
+                </div>
+            `).join('');
+        }
+
+        async function sendGift(giftId) {
+            if (!state.currentChat) return toast('Открой чат для отправки', 'error');
+            const data = await api('/api/gifts/send', 'POST', { 
+                giftId, to: state.partner, chatId: state.currentChat 
+            });
+            if (data.success) {
+                toast('Подарок отправлен!', 'success');
+                loadInventory();
+            } else {
+                toast(data.error, 'error');
+            }
+        }
+
+        // --- ПРОФИЛИ ---
+        function showProfile() {
+            $('prof-avatar').innerHTML = avatarHtml(state.user.name, state.user.avatar);
+            $('prof-name').innerText = state.user.name;
+            $('prof-username').innerText = '@' + state.user.username;
+            $('prof-status').innerText = 'Мой профиль. Нажми на аватарку для смены.';
+            $('profile-modal').style.display = 'flex';
+        }
+
+        async function showChatProfile() {
+            if (!state.partner) return;
+            const data = await api('/api/users/by/' + state.partner);
+            if (!data.success) return;
+            $('prof-avatar').innerHTML = avatarHtml(data.user.name, data.user.avatar);
+            $('prof-name').innerText = data.user.name;
+            $('prof-username').innerText = '@' + data.user.username;
+            $('prof-status').innerText = data.user.bio || 'Пользователь MolotGram';
+            $('profile-modal').style.display = 'flex';
+        }
+
+        function closeProfile() { $('profile-modal').style.display = 'none'; }
+
+        // --- АВТО-ВХОД ПРИ ЗАГРУЗКЕ ---
+        (async function boot() {
+            const data = await api('/api/auth/me');
+            if (data.success && data.user) {
+                state.user = data.user;
+                initApp();
+            }
+        })();
+
+    </script>
+</body>
+</html>
